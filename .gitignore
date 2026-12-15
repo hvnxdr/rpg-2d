@@ -1,0 +1,7 @@
+/target
+/.venv
+/assets/generated_preview
+__pycache__/
+*.pyc
+*.log
+.DS_Store

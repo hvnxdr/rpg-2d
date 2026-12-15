@@ -1,0 +1,27 @@
+[package]
+name = "ashes_of_the_sunken_cathedral"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = true, features = ["wav"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rand = "0.9"
+
+[features]
+default = []
+fast-dev = ["bevy/dynamic_linking"]
+
+# Optimize dependencies even in dev mode so Bevy runs at 120+ FPS during development
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
