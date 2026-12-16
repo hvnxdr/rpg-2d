@@ -8,6 +8,7 @@ use ashes_of_the_sunken_cathedral::{
     audio::GameAudioPlugin,
     camera::GameCameraPlugin,
     combat::CombatPlugin,
+    dev_tools::DevToolsPlugin,
     enemies::EnemiesPlugin,
     shared::{GameState, FIXED_DT},
     spatial::SpatialPlugin,
@@ -65,6 +66,7 @@ fn main() {
         EnemiesPlugin,
         GameAudioPlugin,
         GameUiPlugin,
+        DevToolsPlugin,
     ));
 
     if start_playing {

@@ -690,3 +690,90 @@ fn test_sprite_animator_frame_indexing() {
     assert_eq!(clamped.fps, 0.1);
     assert_eq!(clamped.atlas_index(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// 8. Playtest Dev Tools: Warps, Tuning JSON, and External Dev Commands
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dev_warp_targets_and_tuning_and_commands() {
+    use ashes_of_the_sunken_cathedral::dev_tools::{parse_dev_commands_json, DevCommand, WarpTarget};
+    use ashes_of_the_sunken_cathedral::shared::{AimMode, TuningConfig};
+
+    let bp = build_cathedral_level();
+    let targets = [
+        WarpTarget::Courtyard,
+        WarpTarget::Cloister,
+        WarpTarget::BellKeeper,
+        WarpTarget::Bridge,
+        WarpTarget::VaelorP1,
+        WarpTarget::VaelorP2,
+    ];
+    for target in targets {
+        let (tx, ty) = target.tile_coords(&bp);
+        assert!(tx < bp.width && ty < bp.height, "{:?} out of bounds", target);
+        assert!(
+            !bp.wall_solid[ty * bp.width + tx],
+            "Warp target {:?} at ({}, {}) landed on a solid tile",
+            target,
+            tx,
+            ty
+        );
+    }
+
+    // Verify assets/tuning.json parses cleanly into TuningConfig
+    let raw_tuning = std::fs::read_to_string("assets/tuning.json")
+        .expect("assets/tuning.json must exist");
+    let parsed_tuning: TuningConfig =
+        serde_json::from_str(&raw_tuning).expect("assets/tuning.json must be valid JSON");
+    assert!(parsed_tuning.player_roll_duration > 0.1);
+    assert!(parsed_tuning.parry_active_end > parsed_tuning.parry_active_start);
+
+    // Verify single and batched dev_cmd.json parsing
+    let single = parse_dev_commands_json(r#"{"Warp": "BellKeeper"}"#).unwrap();
+    assert_eq!(single.len(), 1);
+    assert!(matches!(single[0], DevCommand::Warp(WarpTarget::BellKeeper)));
+
+    let batch = parse_dev_commands_json(
+        r#"[{"Warp": "VaelorP2"}, {"SetAimMode": "HybridLockOn"}, {"SetGizmos": true}, {"SetSlowMo": 0.35}, {"CaptureClip": "test"}]"#,
+    )
+    .unwrap();
+    assert_eq!(batch.len(), 5);
+    assert!(matches!(batch[0], DevCommand::Warp(WarpTarget::VaelorP2)));
+    assert!(matches!(batch[1], DevCommand::SetAimMode(AimMode::HybridLockOn)));
+    assert!(matches!(batch[2], DevCommand::SetGizmos(true)));
+}
+
+#[test]
+fn test_combat_aim_modes_resolution() {
+    use ashes_of_the_sunken_cathedral::combat::resolve_combat_aim_dir;
+    use ashes_of_the_sunken_cathedral::shared::AimMode;
+
+    let mouse_mag = Vec2::new(0.0, 1.0);
+    let mouse_raw = Vec2::new(0.6, 0.8).normalize();
+    let lock_dir = Some(Vec2::new(-1.0, 0.0));
+    let move_dir = Vec2::new(0.0, -1.0);
+    let fallback = Vec2::X;
+
+    // MouseAim uses raw cursor even when locked on or walking away
+    let d_raw = resolve_combat_aim_dir(AimMode::MouseAim, true, mouse_mag, mouse_raw, lock_dir, move_dir, fallback);
+    assert!(d_raw.distance(mouse_raw) < 1e-4);
+
+    // MouseMagnet uses magnetized cursor dir
+    let d_mag = resolve_combat_aim_dir(AimMode::MouseMagnet, true, mouse_mag, mouse_raw, lock_dir, move_dir, fallback);
+    assert!(d_mag.distance(mouse_mag) < 1e-4);
+
+    // HybridLockOn prioritizes lock_dir when locked, else mouse_mag
+    let d_hyb_locked = resolve_combat_aim_dir(AimMode::HybridLockOn, true, mouse_mag, mouse_raw, lock_dir, move_dir, fallback);
+    assert!(d_hyb_locked.distance(Vec2::NEG_X) < 1e-4);
+    let d_hyb_free = resolve_combat_aim_dir(AimMode::HybridLockOn, true, mouse_mag, mouse_raw, None, move_dir, fallback);
+    assert!(d_hyb_free.distance(mouse_mag) < 1e-4);
+
+    // MoveFacing ignores mouse and uses move_dir (or lock_dir if locked)
+    let d_move = resolve_combat_aim_dir(AimMode::MoveFacing, true, mouse_mag, mouse_raw, None, move_dir, fallback);
+    assert!(d_move.distance(move_dir) < 1e-4);
+
+    // Gamepad fallback (cursor_active = false) falls back cleanly to lock / move
+    let d_gp = resolve_combat_aim_dir(AimMode::MouseMagnet, false, mouse_mag, mouse_raw, None, move_dir, fallback);
+    assert!(d_gp.distance(move_dir) < 1e-4);
+}

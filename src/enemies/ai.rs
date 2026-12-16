@@ -538,7 +538,12 @@ pub fn standard_enemy_ai_system(
             dt,
         );
 
-        sprite.flip_x = facing.0.x < -0.05;
+        // Symmetric deadzone prevents left/right flicker when aligned vertically with target
+        if facing.0.x < -0.12 {
+            sprite.flip_x = true;
+        } else if facing.0.x > 0.12 {
+            sprite.flip_x = false;
+        }
     }
 }
 
@@ -702,18 +707,25 @@ fn tick_standard_enemy(
         return;
     }
 
-    // Disengage when the player flees or the enemy is dragged off its leash.
+    // Disengage when the player flees or the enemy is dragged past its leash.
+    // Set a short leash-return cooldown (`state_timer = 1.4s`) plus spatial hysteresis
+    // so the enemy walks back inside its territory instead of ping-ponging at the edge.
     if matches!(ai.state, EnemyAiState::Chase | EnemyAiState::Strafe) && !in_leash {
         ai.state = EnemyAiState::Patrol;
-        ai.state_timer = 0.0;
+        ai.state_timer = 1.4;
         ai.attack_hit_spawned = false;
     }
 
     // -----------------------------------------------------------------
-    // Idle / Patrol: acquire player, otherwise walk the patrol line.
+    // Idle / Patrol: acquire player (with leash hysteresis), otherwise patrol / return home.
     // -----------------------------------------------------------------
+    let reaggro_home_limit = ai.leash_radius * 0.80;
     if matches!(ai.state, EnemyAiState::Idle | EnemyAiState::Patrol) {
-        if in_leash && dist <= ai.aggro_radius {
+        let returning_cooldown = ai.state == EnemyAiState::Patrol && ai.state_timer > 0.0;
+        let can_aggro = !returning_cooldown
+            && dist <= ai.aggro_radius
+            && home_dist <= reaggro_home_limit;
+        if can_aggro {
             ai.state = EnemyAiState::Chase;
             ai.state_timer = 0.0;
             ai.attack_hit_spawned = false;
@@ -724,10 +736,10 @@ fn tick_standard_enemy(
     }
 
     if !in_leash {
-        ai.state = EnemyAiState::Idle;
-        ai.state_timer = 0.0;
-        vel.0 = Vec2::ZERO;
-        animator.play(ROW_IDLE, 4, 6.0, true);
+        ai.state = EnemyAiState::Patrol;
+        ai.state_timer = 1.4;
+        ai.attack_hit_spawned = false;
+        tick_idle_and_patrol(pos, profile, ai, vel, facing, animator, dt);
         return;
     }
 
@@ -786,7 +798,7 @@ fn tick_idle_and_patrol(
             animator.play(ROW_IDLE, 4, 6.0, true);
             ai.state_timer -= dt;
             if ai.state_timer <= 0.0 {
-                if ai.patrol_offset.length_squared() > 4.0 {
+                if ai.patrol_offset.length_squared() > 4.0 || pos.distance(ai.home) > 12.0 {
                     ai.state = EnemyAiState::Patrol;
                     ai.state_timer = 0.0;
                 } else {
@@ -795,18 +807,34 @@ fn tick_idle_and_patrol(
             }
         }
         EnemyAiState::Patrol => {
+            // Tick down leash-return cooldown if active
+            if ai.state_timer > 0.0 {
+                ai.state_timer = (ai.state_timer - dt).max(0.0);
+            }
+
             let offset_len = ai.patrol_offset.length();
-            if offset_len < 2.0 {
-                ai.state = EnemyAiState::Idle;
-                ai.state_timer = profile.patrol_pause;
-                vel.0 = Vec2::ZERO;
-                animator.play(ROW_IDLE, 4, 6.0, true);
+            let home_dist = pos.distance(ai.home);
+            let returning_home = home_dist > offset_len + 24.0;
+
+            // Stationary guards still walk back to `ai.home` after a chase!
+            if offset_len < 2.0 && !returning_home {
+                if home_dist > 8.0 {
+                    let to_home = ai.home - pos;
+                    let dir = to_home / home_dist;
+                    facing.0 = dir;
+                    vel.0 = dir * ai.move_speed * 0.55;
+                    animator.play(ROW_WALK, 6, 9.0, true);
+                } else {
+                    ai.state = EnemyAiState::Idle;
+                    ai.state_timer = profile.patrol_pause;
+                    vel.0 = Vec2::ZERO;
+                    animator.play(ROW_IDLE, 4, 6.0, true);
+                }
                 return;
             }
 
             let sign = if ai.strafe_dir >= 0.0 { 1.0f32 } else { -1.0f32 };
-            let home_dist = pos.distance(ai.home);
-            let target = if home_dist > offset_len + 24.0 {
+            let target = if returning_home {
                 ai.home
             } else {
                 ai.home + ai.patrol_offset * sign
@@ -814,7 +842,7 @@ fn tick_idle_and_patrol(
             let to_target = target - pos;
             let d = to_target.length();
 
-            if d < 4.0 {
+            if d < 6.0 {
                 ai.strafe_dir = -sign;
                 ai.state = EnemyAiState::Idle;
                 ai.state_timer = profile.patrol_pause;
@@ -823,7 +851,8 @@ fn tick_idle_and_patrol(
             } else {
                 let dir = to_target / d;
                 facing.0 = dir;
-                vel.0 = dir * ai.move_speed * 0.45;
+                let speed_mult = if returning_home { 0.65 } else { 0.45 };
+                vel.0 = dir * ai.move_speed * speed_mult;
                 animator.play(ROW_WALK, 6, 9.0, true);
             }
         }
@@ -848,7 +877,13 @@ fn tick_melee_chaser(
     }
 
     let keep_distance = ai.preferred_range.max(26.0);
-    if dist > keep_distance {
+    let was_moving = vel.0.length_squared() > 1.0;
+    let resume_distance = if was_moving {
+        keep_distance
+    } else {
+        keep_distance + 6.0
+    };
+    if dist > resume_distance {
         vel.0 = dir_to_player * ai.move_speed;
         animator.play(ROW_WALK, 6, 9.0, true);
     } else {
@@ -961,14 +996,17 @@ fn tick_ranged(
     }
 
     let perp = Vec2::new(-dir_to_player.y, dir_to_player.x) * ai.strafe_dir;
+    let was_moving = vel.0.length_squared() > 1.0;
+    let retreat_threshold = if was_moving { min_range + 8.0 } else { min_range - 4.0 };
+    let advance_threshold = if was_moving { max_range - 6.0 } else { max_range + 4.0 };
     let move_dir = if !has_los {
         // Reposition to regain line of sight with a slight diagonal cut.
         (dir_to_player + perp * 0.2).normalize_or_zero()
-    } else if dist < min_range {
+    } else if dist < retreat_threshold {
         // Player closed in: retreat while keeping a shallow sidestep.
         let away = -dir_to_player + perp * 0.3;
         away.normalize_or_zero()
-    } else if dist > max_range {
+    } else if dist > advance_threshold {
         dir_to_player
     } else {
         // In the preferred band: root and aim (or recover after firing).

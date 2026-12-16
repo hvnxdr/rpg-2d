@@ -607,7 +607,7 @@ fn spawn_title_screen_system(
                         ));
                         legend.spawn((
                             Text::new(
-                                "Q/F Parry  |  R Estus  |  Tab Lock-On  |  E Interact  |  F3 Perf",
+                                "Q/F Parry  |  R Estus  |  Tab Lock-On  |  E Interact  |  ` Dev Drawer",
                             ),
                             ui_font(13.5),
                             TextColor(COL_PARCHMENT.with_alpha(0.92)),
@@ -1183,7 +1183,7 @@ fn spawn_hud_for_state(commands: &mut Commands, state: GameState) {
             ))
             .with_children(|perf| {
                 perf.spawn((
-                    Text::new("F3  PERFORMANCE"),
+                    Text::new("PERFORMANCE  [` -> P / F3]"),
                     ui_font(11.5),
                     TextColor(COL_GOLD),
                     LetterSpacing::Px(2.2),

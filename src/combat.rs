@@ -4,9 +4,60 @@
 //! - Shield block, timed parry + critical riposte, Estus Flask, target lock-on
 //! - O(1) SpatialHash melee hitboxes & projectiles, poise/stagger, hitstop, death & bloodstain
 
+use std::f32::consts::FRAC_PI_2;
+
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use crate::camera::MainCamera;
 use crate::shared::*;
 use crate::spatial::SpatialHash;
+
+#[derive(SystemParam)]
+struct CombatWriters<'w> {
+    vfx: MessageWriter<'w, SpawnVfxMessage>,
+    sfx: MessageWriter<'w, PlaySfxMessage>,
+    shake: MessageWriter<'w, CameraShakeMessage>,
+    hitstop: MessageWriter<'w, HitstopMessage>,
+    damage: MessageWriter<'w, DamageMessage>,
+}
+
+/// Exponentially damps `current` toward `target` smoothly regardless of framerate.
+#[inline]
+fn damp_vec2(current: Vec2, target: Vec2, rate: f32, dt: f32) -> Vec2 {
+    if rate <= 0.01 {
+        return target;
+    }
+    let alpha = 1.0 - (-rate * dt).exp();
+    current.lerp(target, alpha)
+}
+
+/// Resolves the player's combat aim direction (attacks, block, parry) according to the active `AimMode`.
+pub fn resolve_combat_aim_dir(
+    mode: AimMode,
+    cursor_active: bool,
+    mouse_aim_dir: Vec2,
+    raw_cursor_dir: Vec2,
+    lock_dir: Option<Vec2>,
+    move_input: Vec2,
+    fallback_facing: Vec2,
+) -> Vec2 {
+    let valid = |v: Vec2| (v.length_squared() > 0.01).then(|| v.normalize());
+    let valid_lock = lock_dir.and_then(valid);
+    let valid_move = valid(move_input);
+    let valid_mouse_mag = if cursor_active { valid(mouse_aim_dir) } else { None };
+    let valid_mouse_raw = if cursor_active { valid(raw_cursor_dir) } else { None };
+    let fallback = valid(fallback_facing).unwrap_or(Vec2::X);
+
+    match mode {
+        AimMode::MoveFacing => valid_lock.or(valid_move).unwrap_or(fallback),
+        AimMode::MouseAim => valid_mouse_raw.or(valid_lock).or(valid_move).unwrap_or(fallback),
+        AimMode::MouseMagnet | AimMode::CursorFace => {
+            valid_mouse_mag.or(valid_lock).or(valid_move).unwrap_or(fallback)
+        }
+        AimMode::HybridLockOn => valid_lock.or(valid_mouse_mag).or(valid_move).unwrap_or(fallback),
+    }
+}
 
 pub struct CombatPlugin;
 
@@ -17,7 +68,13 @@ impl Plugin for CombatPlugin {
                 Update,
                 (
                     tick_hitstop_system,
-                    capture_player_input_system.run_if(in_state(GameState::Playing)),
+                    (
+                        update_mouse_aim_state_system,
+                        capture_player_input_system,
+                        draw_aim_reticle_system,
+                    )
+                        .chain()
+                        .run_if(in_state(GameState::Playing)),
                     update_lock_on_reticle_system.run_if(in_state(GameState::Playing)),
                     emit_ashen_resin_blade_embers_system.run_if(in_state(GameState::Playing)),
                     highlight_riposteable_targets_system.run_if(in_state(GameState::Playing)),
@@ -121,10 +178,117 @@ fn tick_hitstop_system(
     }
 }
 
+/// Projects the OS cursor into 2D world coordinates, detects KBM vs. Gamepad usage,
+/// and computes optional soft cone magnetism toward nearby living enemies.
+#[allow(clippy::too_many_arguments)]
+fn update_mouse_aim_state_system(
+    tuning: Res<TuningConfig>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    gamepads: Query<&Gamepad>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    player_q: Query<(&Transform, &Facing), With<Player>>,
+    enemies_q: Query<(Entity, &Transform, &Health), (With<Enemy>, Without<Player>)>,
+    mut prev_vp: Local<Option<Vec2>>,
+    mut mouse_aim: ResMut<MouseAimState>,
+) {
+    let Ok((player_tf, facing)) = player_q.single() else {
+        return;
+    };
+    let player_pos = player_tf.translation.truncate();
+
+    let mut gp_used = false;
+    for gp in &gamepads {
+        let lx = gp.get(GamepadAxis::LeftStickX).unwrap_or(0.0);
+        let ly = gp.get(GamepadAxis::LeftStickY).unwrap_or(0.0);
+        if lx.abs() > 0.25
+            || ly.abs() > 0.25
+            || gp.just_pressed(GamepadButton::RightTrigger)
+            || gp.just_pressed(GamepadButton::RightTrigger2)
+            || gp.just_pressed(GamepadButton::South)
+            || gp.just_pressed(GamepadButton::East)
+        {
+            gp_used = true;
+        }
+    }
+
+    let cursor_vp = windows.single().ok().and_then(|w| w.cursor_position());
+    let mouse_moved = match (cursor_vp, *prev_vp) {
+        (Some(cur), Some(prev)) => cur.distance_squared(prev) > 0.25,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    *prev_vp = cursor_vp;
+
+    let mouse_clicked = mouse.just_pressed(MouseButton::Left)
+        || mouse.just_pressed(MouseButton::Right)
+        || mouse.just_pressed(MouseButton::Middle);
+
+    if mouse_moved || mouse_clicked {
+        mouse_aim.cursor_active = true;
+    } else if gp_used {
+        mouse_aim.cursor_active = false;
+    }
+
+    let world_pos = cursor_vp.and_then(|vp| {
+        cam_q
+            .single()
+            .ok()
+            .and_then(|(cam, gtf)| cam.viewport_to_world_2d(gtf, vp).ok())
+    });
+    mouse_aim.world_pos = world_pos;
+
+    let raw_dir = world_pos
+        .map(|wp| (wp - player_pos).normalize_or_zero())
+        .filter(|d| d.length_squared() > 0.01)
+        .unwrap_or_else(|| facing.0.normalize_or_zero());
+
+    // Soft aim magnetism: gently snaps to the best enemy inside the cursor cone
+    let mut magnet_target = None;
+    let mut final_dir = raw_dir;
+    if tuning.aim_mode.uses_magnetism()
+        && mouse_aim.cursor_active
+        && raw_dir.length_squared() > 0.01
+    {
+        let cos_threshold = tuning.aim_magnet_deg.clamp(0.0, 60.0).to_radians().cos();
+        let max_range = tuning.aim_magnet_range.max(24.0);
+        let mut best: Option<(Entity, Vec2, f32)> = None;
+        for (entity, etf, ehp) in &enemies_q {
+            if ehp.is_dead() {
+                continue;
+            }
+            let to_enemy = etf.translation.truncate() - player_pos;
+            let dist = to_enemy.length();
+            if dist < 4.0 || dist > max_range {
+                continue;
+            }
+            let dir_to_enemy = to_enemy / dist;
+            let dot = raw_dir.dot(dir_to_enemy);
+            if dot >= cos_threshold {
+                // Prefer tighter angular match, tie-breaking by closer target
+                let score = (1.0 - dot) * 3.0 + (dist / max_range) * 0.35;
+                if best.is_none_or(|(_, _, bs)| score < bs) {
+                    best = Some((entity, dir_to_enemy, score));
+                }
+            }
+        }
+        if let Some((entity, dir, _)) = best {
+            magnet_target = Some(entity);
+            final_dir = dir;
+        }
+    }
+
+    mouse_aim.magnet_target = magnet_target;
+    mouse_aim.aim_dir = final_dir;
+}
+
 /// Captures keyboard, mouse, and gamepad actions into `InputBuffer` and handles lock-on toggle.
 #[allow(clippy::too_many_arguments)]
 fn capture_player_input_system(
     time: Res<Time>,
+    tuning: Res<TuningConfig>,
+    mouse_aim: Res<MouseAimState>,
+    dev: Res<DevToolsState>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     gamepads: Query<&Gamepad>,
@@ -141,6 +305,10 @@ fn capture_player_input_system(
             buffer.action = None;
             buffer.move_dir = Vec2::ZERO;
         }
+    }
+
+    if dev.drawer_open {
+        return;
     }
 
     let move_dir = read_move_vector(&keys, &gamepads);
@@ -177,16 +345,17 @@ fn capture_player_input_system(
     let lock_pressed =
         keys.just_pressed(KeyCode::Tab) || mouse.just_pressed(MouseButton::Middle) || gp_lock;
 
+    let buf_window = tuning.input_buffer_window.max(0.02);
     if parry_pressed {
-        buffer.push(BufferedInput::Parry, INPUT_BUFFER_WINDOW, move_dir);
+        buffer.push(BufferedInput::Parry, buf_window, move_dir);
     } else if roll_pressed {
-        buffer.push(BufferedInput::Roll, INPUT_BUFFER_WINDOW, move_dir);
+        buffer.push(BufferedInput::Roll, buf_window, move_dir);
     } else if heavy_pressed {
-        buffer.push(BufferedInput::HeavyAttack, INPUT_BUFFER_WINDOW, move_dir);
+        buffer.push(BufferedInput::HeavyAttack, buf_window, move_dir);
     } else if light_pressed {
-        buffer.push(BufferedInput::LightAttack, INPUT_BUFFER_WINDOW, move_dir);
+        buffer.push(BufferedInput::LightAttack, buf_window, move_dir);
     } else if estus_pressed {
-        buffer.push(BufferedInput::Estus, INPUT_BUFFER_WINDOW, move_dir);
+        buffer.push(BufferedInput::Estus, buf_window, move_dir);
     }
 
     // Lock-on validation & toggle
@@ -204,14 +373,24 @@ fn capture_player_input_system(
         if lock_on.target.is_some() {
             lock_on.target = None;
         } else {
+            // In mouse aim modes, Tab / MMB locks onto the enemy closest to the mouse cursor!
+            let anchor = if tuning.aim_mode.uses_mouse() && mouse_aim.cursor_active {
+                mouse_aim.world_pos.unwrap_or(player_pos)
+            } else {
+                player_pos
+            };
             let mut best: Option<(Entity, f32)> = None;
             for (entity, tf, hp) in &enemies_q {
                 if hp.is_dead() {
                     continue;
                 }
-                let dist = tf.translation.truncate().distance(player_pos);
-                if dist <= LOCK_ON_RANGE && best.is_none_or(|(_, d)| dist < d) {
-                    best = Some((entity, dist));
+                let epos = tf.translation.truncate();
+                if epos.distance(player_pos) > LOCK_ON_RANGE {
+                    continue;
+                }
+                let score_dist = epos.distance(anchor);
+                if best.is_none_or(|(_, d)| score_dist < d) {
+                    best = Some((entity, score_dist));
                 }
             }
             lock_on.target = best.map(|(e, _)| e);
@@ -251,17 +430,16 @@ fn read_move_vector(keys: &ButtonInput<KeyCode>, gamepads: &Query<&Gamepad>) -> 
 fn player_combat_state_machine_system(
     mut commands: Commands,
     time: Res<Time>,
+    tuning: Res<TuningConfig>,
+    mouse_aim: Res<MouseAimState>,
+    dev: Res<DevToolsState>,
     hitstop: Res<HitstopState>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     gamepads: Query<&Gamepad>,
     mut progress: ResMut<PlayerProgress>,
     mut next_state: ResMut<NextState<GameState>>,
-    mut vfx_writer: MessageWriter<SpawnVfxMessage>,
-    mut sfx_writer: MessageWriter<PlaySfxMessage>,
-    mut shake_writer: MessageWriter<CameraShakeMessage>,
-    mut hitstop_writer: MessageWriter<HitstopMessage>,
-    mut damage_writer: MessageWriter<DamageMessage>,
+    mut writers: CombatWriters,
     mut player_q: Query<
         (
             Entity,
@@ -282,6 +460,11 @@ fn player_combat_state_machine_system(
     >,
     targets_q: Query<(Entity, &Transform, &Health, Option<&Riposteable>), (With<Enemy>, Without<Player>)>,
 ) {
+    let vfx_writer = &mut writers.vfx;
+    let sfx_writer = &mut writers.sfx;
+    let shake_writer = &mut writers.shake;
+    let hitstop_writer = &mut writers.hitstop;
+    let damage_writer = &mut writers.damage;
     if hitstop.remaining > 0.0 {
         return;
     }
@@ -308,26 +491,51 @@ fn player_combat_state_machine_system(
     };
 
     let pos = tf.translation.truncate();
-    let move_input = read_move_vector(&keys, &gamepads);
+    let move_input = if dev.drawer_open {
+        Vec2::ZERO
+    } else {
+        read_move_vector(&keys, &gamepads)
+    };
     let mut gp_block = false;
     let mut gp_sprint = false;
-    for gp in &gamepads {
-        gp_block |= gp.pressed(GamepadButton::LeftTrigger);
-        gp_sprint |= gp.pressed(GamepadButton::East);
+    if !dev.drawer_open {
+        for gp in &gamepads {
+            gp_block |= gp.pressed(GamepadButton::LeftTrigger);
+            gp_sprint |= gp.pressed(GamepadButton::East);
+        }
     }
-    let block_held = mouse.pressed(MouseButton::Right) || keys.pressed(KeyCode::KeyL) || gp_block;
-    let sprint_held =
-        (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) || gp_sprint)
-            && move_input.length_squared() > 0.1
-            && stamina.can_spend();
+    let block_held = !dev.drawer_open
+        && (mouse.pressed(MouseButton::Right) || keys.pressed(KeyCode::KeyL) || gp_block);
+    let sprint_held = !dev.drawer_open
+        && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) || gp_sprint)
+        && move_input.length_squared() > 0.1
+        && stamina.can_spend();
 
-    // Update locked-on facing when idle/moving/blocking
+    // Update locked-on and mouse combat aim vectors
     let lock_dir = lock_on.target.and_then(|t| {
         targets_q
             .get(t)
             .ok()
             .map(|(_, ttf, _, _)| (ttf.translation.truncate() - pos).normalize_or_zero())
     });
+    let raw_cursor_dir = mouse_aim
+        .world_pos
+        .map(|wp| (wp - pos).normalize_or_zero())
+        .unwrap_or(Vec2::ZERO);
+    let combat_aim_dir = resolve_combat_aim_dir(
+        tuning.aim_mode,
+        mouse_aim.cursor_active,
+        mouse_aim.aim_dir,
+        raw_cursor_dir,
+        lock_dir,
+        move_input,
+        facing.0,
+    );
+    let standing_roll_fallback = if tuning.aim_mode.uses_mouse() && mouse_aim.cursor_active {
+        combat_aim_dir
+    } else {
+        facing.0
+    };
 
     // Helper: check for nearby Riposteable enemy when pressing light attack
     let find_riposte_target = || -> Option<(Entity, Vec2)> {
@@ -338,7 +546,7 @@ fn player_combat_state_machine_system(
             }
             let epos = etf.translation.truncate();
             let d = epos.distance(pos);
-            if d <= RIPOSTE_RANGE && best.is_none_or(|(_, _, bd)| d < bd) {
+            if d <= tuning.riposte_range && best.is_none_or(|(_, _, bd)| d < bd) {
                 best = Some((e, epos, d));
             }
         }
@@ -383,10 +591,10 @@ fn player_combat_state_machine_system(
             // Smooth velocity curve: burst out fast, settle smoothly at recovery
             let t = (elapsed / duration).clamp(0.0, 1.0);
             let speed_mult = if t < 0.72 { 1.0 } else { 0.35 };
-            vel.0 = dir * PLAYER_ROLL_SPEED * speed_mult;
+            vel.0 = dir * tuning.player_roll_speed * speed_mult;
 
             // Exact Souls i-frames window
-            if elapsed >= PLAYER_ROLL_IFRAME_START && elapsed <= PLAYER_ROLL_IFRAME_END {
+            if elapsed >= tuning.player_roll_iframe_start && elapsed <= tuning.player_roll_iframe_end {
                 invuln.timer = invuln.timer.max(0.03);
                 invuln.from_roll = true;
             }
@@ -403,18 +611,23 @@ fn player_combat_state_machine_system(
                 });
             }
 
-            // Allow snappy Souls roll-attack cancel in late roll recovery
-            if t >= 0.74 {
+            // Allow snappy Souls roll-attack cancel in late roll recovery (re-aimed via active AimMode!)
+            if t >= 0.72 {
                 if let Some(BufferedInput::LightAttack) = buffer.action {
                     if stamina.can_spend() {
                         buffer.take();
-                        let attack_dir = lock_dir
-                            .filter(|d| d.length_squared() > 0.01)
-                            .unwrap_or(dir);
+                        let attack_dir = if tuning.aim_mode.uses_mouse() && mouse_aim.cursor_active {
+                            combat_aim_dir
+                        } else {
+                            lock_dir
+                                .filter(|d| d.length_squared() > 0.01)
+                                .unwrap_or(dir)
+                        };
                         next_action = Some(start_attack(
                             2,
                             false,
                             attack_dir,
+                            &tuning,
                             &mut stamina,
                             &mut anim,
                             &mut facing,
@@ -450,25 +663,25 @@ fn player_combat_state_machine_system(
             elapsed += dt;
             let t = (elapsed / duration).clamp(0.0, 1.0);
 
-            // Controlled forward step during windup/strike for tactile Souls commitment
+            // Controlled forward step during windup/strike with smooth momentum decay in recovery
             if elapsed >= active_start - 0.05 && elapsed <= active_start + 0.10 {
                 let lunge_spd = if heavy { 175.0 } else { 115.0 };
-                vel.0 = lunge_dir * lunge_spd;
+                vel.0 = damp_vec2(vel.0, lunge_dir * lunge_spd, 28.0, dt);
             } else {
-                vel.0 = Vec2::ZERO;
+                vel.0 = damp_vec2(vel.0, Vec2::ZERO, tuning.velocity_damping, dt);
             }
 
             // Spawn active hitbox + weapon slash VFX + audio on exact active frame
             if !hit_spawned && elapsed >= active_start {
                 hit_spawned = true;
                 let dmg_mult = if heavy {
-                    1.75
+                    tuning.heavy_damage_mult
                 } else if combo_step == 3 {
-                    1.35
+                    1.35 * tuning.light_damage_mult
                 } else if combo_step == 2 {
-                    1.08
+                    1.08 * tuning.light_damage_mult
                 } else {
-                    1.0
+                    tuning.light_damage_mult
                 };
                 let poise_mult = if heavy {
                     2.1
@@ -521,8 +734,9 @@ fn player_combat_state_machine_system(
                 }));
             }
 
-            // Open combo / roll cancel window in late recovery
-            if t >= 0.66 {
+            // Open combo / roll / parry / block cancel window in late recovery
+            let cancel_ratio = tuning.attack_cancel_ratio.clamp(0.35, 0.90);
+            if t >= cancel_ratio {
                 combo_window_open = true;
             }
 
@@ -531,34 +745,73 @@ fn player_combat_state_machine_system(
                     if stamina.can_spend() {
                         buffer.take();
                         next_action = Some(start_roll(
+                            &tuning,
                             &mut stamina,
                             &mut anim,
                             &mut facing,
                             move_input,
                             buffer.move_dir,
-                            &mut sfx_writer,
-                            &mut vfx_writer,
+                            standing_roll_fallback,
+                            sfx_writer,
+                            vfx_writer,
                             pos,
                         ));
+                    }
+                } else if let Some(BufferedInput::Parry) = buffer.action {
+                    if stamina.can_spend() {
+                        buffer.take();
+                        facing.0 = combat_aim_dir;
+                        stamina.consume(
+                            tuning.stamina_cost_parry,
+                            tuning.stamina_regen_delay,
+                            tuning.stamina_exhausted_delay,
+                        );
+                        anim.force_play(8, 5, 13.0, false);
+                        sfx_writer.write(PlaySfxMessage::new(SfxKind::SwordSwing2));
+                        next_action = Some(PlayerAction::Parrying {
+                            elapsed: 0.0,
+                            duration: tuning.parry_duration,
+                        });
                     }
                 } else if !heavy && combo_step < 3 {
                     if let Some(BufferedInput::LightAttack) = buffer.action {
                         if stamina.can_spend() {
                             buffer.take();
-                            let dir = lock_dir
-                                .filter(|d| d.length_squared() > 0.01)
-                                .or_else(|| (move_input.length_squared() > 0.01).then(|| move_input.normalize()))
-                                .unwrap_or(facing.0);
                             next_action = Some(start_attack(
                                 combo_step + 1,
                                 false,
-                                dir,
+                                combat_aim_dir,
+                                &tuning,
+                                &mut stamina,
+                                &mut anim,
+                                &mut facing,
+                            ));
+                        }
+                    } else if let Some(BufferedInput::HeavyAttack) = buffer.action {
+                        if stamina.can_spend() {
+                            buffer.take();
+                            next_action = Some(start_attack(
+                                1,
+                                true,
+                                combat_aim_dir,
+                                &tuning,
                                 &mut stamina,
                                 &mut anim,
                                 &mut facing,
                             ));
                         }
                     }
+                }
+
+                // Allow raising shield smoothly out of late recovery
+                if next_action.is_none()
+                    && block_held
+                    && stamina.exhausted_timer <= 0.0
+                    && t >= (cancel_ratio + 0.08).min(0.85)
+                {
+                    facing.0 = combat_aim_dir;
+                    anim.play(7, 4, 6.0, true);
+                    next_action = Some(PlayerAction::Blocking);
                 }
             }
 
@@ -613,7 +866,7 @@ fn player_combat_state_machine_system(
                         damage_writer.write(DamageMessage {
                             target,
                             attacker: Some(player_entity),
-                            amount: stats.base_damage * RIPOSTE_DAMAGE_MULT,
+                            amount: stats.base_damage * tuning.riposte_damage_mult,
                             poise_damage: 0.0,
                             knockback: dir * 280.0,
                             parryable: false,
@@ -639,7 +892,9 @@ fn player_combat_state_machine_system(
                             trauma: 0.72,
                             direction: dir,
                         });
-                        hitstop_writer.write(HitstopMessage { duration: 0.12 });
+                        hitstop_writer.write(HitstopMessage {
+                            duration: tuning.hitstop_riposte,
+                        });
                         commands.entity(target).remove::<Riposteable>();
                     }
                 }
@@ -663,11 +918,11 @@ fn player_combat_state_machine_system(
             mut healed,
         } => {
             // Slow walk while drinking Estus (just like DS3!)
-            vel.0 = move_input * (PLAYER_WALK_SPEED * 0.32);
+            vel.0 = move_input * (tuning.player_walk_speed * 0.32);
             elapsed += dt;
-            if !healed && elapsed >= ESTUS_HEAL_TRIGGER_TIME {
+            if !healed && elapsed >= tuning.estus_heal_trigger_time {
                 healed = true;
-                hp.current = (hp.current + ESTUS_HEAL_AMOUNT).min(hp.max);
+                hp.current = (hp.current + tuning.estus_heal_amount).min(hp.max);
                 hp.display_delayed = hp.display_delayed.max(hp.current);
                 vfx_writer.write(SpawnVfxMessage {
                     kind: VfxKind::EstusHeal,
@@ -698,28 +953,31 @@ fn player_combat_state_machine_system(
                     BufferedInput::Roll if stamina.can_spend() => {
                         buffer.take();
                         next_action = Some(start_roll(
+                            &tuning,
                             &mut stamina,
                             &mut anim,
                             &mut facing,
                             move_input,
                             buffered_dir,
-                            &mut sfx_writer,
-                            &mut vfx_writer,
+                            standing_roll_fallback,
+                            sfx_writer,
+                            vfx_writer,
                             pos,
                         ));
                     }
                     BufferedInput::Parry if stamina.can_spend() => {
                         buffer.take();
+                        facing.0 = combat_aim_dir;
                         stamina.consume(
-                            STAMINA_COST_PARRY,
-                            STAMINA_REGEN_DELAY,
-                            STAMINA_EXHAUSTED_DELAY,
+                            tuning.stamina_cost_parry,
+                            tuning.stamina_regen_delay,
+                            tuning.stamina_exhausted_delay,
                         );
                         anim.force_play(8, 5, 13.0, false);
                         sfx_writer.write(PlaySfxMessage::new(SfxKind::SwordSwing2));
                         next_action = Some(PlayerAction::Parrying {
                             elapsed: 0.0,
-                            duration: PARRY_DURATION,
+                            duration: tuning.parry_duration,
                         });
                     }
                     BufferedInput::LightAttack if stamina.can_spend() => {
@@ -738,16 +996,13 @@ fn player_combat_state_machine_system(
                                 strike_done: false,
                             });
                         } else {
-                            let dir = lock_dir
-                                .filter(|d| d.length_squared() > 0.01)
-                                .or_else(|| (move_input.length_squared() > 0.01).then(|| move_input.normalize()))
-                                .unwrap_or(facing.0);
                             // Running attack leaps into a snappy diagonal cleave (combo step 2)
                             let step = if was_sprinting { 2 } else { 1 };
                             next_action = Some(start_attack(
                                 step,
                                 false,
-                                dir,
+                                combat_aim_dir,
+                                &tuning,
                                 &mut stamina,
                                 &mut anim,
                                 &mut facing,
@@ -756,14 +1011,11 @@ fn player_combat_state_machine_system(
                     }
                     BufferedInput::HeavyAttack if stamina.can_spend() => {
                         buffer.take();
-                        let dir = lock_dir
-                            .filter(|d| d.length_squared() > 0.01)
-                            .or_else(|| (move_input.length_squared() > 0.01).then(|| move_input.normalize()))
-                            .unwrap_or(facing.0);
                         next_action = Some(start_attack(
                             1,
                             true,
-                            dir,
+                            combat_aim_dir,
+                            &tuning,
                             &mut stamina,
                             &mut anim,
                             &mut facing,
@@ -776,7 +1028,7 @@ fn player_combat_state_machine_system(
                             anim.force_play(9, 6, 8.5, false);
                             next_action = Some(PlayerAction::DrinkingEstus {
                                 elapsed: 0.0,
-                                duration: ESTUS_DRINK_DURATION,
+                                duration: tuning.estus_drink_duration,
                                 healed: false,
                             });
                         }
@@ -789,18 +1041,15 @@ fn player_combat_state_machine_system(
             if let Some(na) = next_action.take() {
                 *action = na;
             } else if block_held && stamina.exhausted_timer <= 0.0 {
-                if let Some(ld) = lock_dir {
-                    if ld.length_squared() > 0.01 {
-                        facing.0 = ld;
-                    }
-                } else if move_input.length_squared() > 0.01 {
-                    facing.0 = move_input.normalize();
-                }
-                vel.0 = move_input * PLAYER_BLOCK_SPEED;
+                // Shield faces cursor (or locked target) so you can backpedal while guarding!
+                facing.0 = combat_aim_dir;
+                vel.0 = damp_vec2(vel.0, move_input * tuning.player_block_speed, tuning.move_accel, dt);
                 anim.play(7, 4, 6.0, true);
                 *action = PlayerAction::Blocking;
             } else if move_input.length_squared() > 0.01 {
-                if let Some(ld) = lock_dir {
+                if tuning.aim_mode == AimMode::CursorFace && mouse_aim.cursor_active && !sprint_held {
+                    facing.0 = combat_aim_dir;
+                } else if let Some(ld) = lock_dir {
                     if ld.length_squared() > 0.01 && !sprint_held {
                         facing.0 = ld;
                     } else {
@@ -811,15 +1060,15 @@ fn player_combat_state_machine_system(
                 }
                 let speed = if sprint_held {
                     stamina.consume(
-                        STAMINA_COST_SPRINT_PER_SEC * dt,
+                        tuning.stamina_cost_sprint_per_sec * dt,
                         0.28,
-                        STAMINA_EXHAUSTED_DELAY,
+                        tuning.stamina_exhausted_delay,
                     );
-                    PLAYER_SPRINT_SPEED
+                    tuning.player_sprint_speed
                 } else {
-                    PLAYER_WALK_SPEED
+                    tuning.player_walk_speed
                 };
-                vel.0 = move_input * speed;
+                vel.0 = damp_vec2(vel.0, move_input * speed, tuning.move_accel, dt);
                 anim.play(1, 8, if sprint_held { 14.5 } else { 10.5 }, true);
 
                 // Subtle footstep audio & dust on stride peaks
@@ -837,12 +1086,14 @@ fn player_combat_state_machine_system(
                     sprinting: sprint_held,
                 };
             } else {
-                if let Some(ld) = lock_dir {
+                if tuning.aim_mode == AimMode::CursorFace && mouse_aim.cursor_active {
+                    facing.0 = combat_aim_dir;
+                } else if let Some(ld) = lock_dir {
                     if ld.length_squared() > 0.01 {
                         facing.0 = ld;
                     }
                 }
-                vel.0 = Vec2::ZERO;
+                vel.0 = damp_vec2(vel.0, Vec2::ZERO, tuning.velocity_damping, dt);
                 anim.play(0, 6, 6.5, true);
                 *action = PlayerAction::Idle;
             }
@@ -857,11 +1108,13 @@ fn player_combat_state_machine_system(
 
 #[allow(clippy::too_many_arguments)]
 fn start_roll(
+    tuning: &TuningConfig,
     stamina: &mut Stamina,
     anim: &mut SpriteAnimator,
     facing: &mut Facing,
     move_input: Vec2,
     buffered_dir: Vec2,
+    standing_fallback: Vec2,
     sfx_writer: &mut MessageWriter<PlaySfxMessage>,
     vfx_writer: &mut MessageWriter<SpawnVfxMessage>,
     pos: Vec2,
@@ -871,16 +1124,17 @@ fn start_roll(
     } else if buffered_dir.length_squared() > 0.01 {
         buffered_dir.normalize()
     } else {
-        facing.0.normalize_or_zero()
+        standing_fallback.normalize_or_zero()
     };
     let dir = if dir.length_squared() > 0.01 { dir } else { Vec2::X };
     facing.0 = dir;
     stamina.consume(
-        STAMINA_COST_ROLL,
-        STAMINA_REGEN_DELAY,
-        STAMINA_EXHAUSTED_DELAY,
+        tuning.stamina_cost_roll,
+        tuning.stamina_regen_delay,
+        tuning.stamina_exhausted_delay,
     );
-    anim.force_play(2, 6, 15.0, false);
+    let dur = tuning.player_roll_duration.max(0.12);
+    anim.force_play(2, 6, 6.0 / dur, false);
     sfx_writer.write(PlaySfxMessage::with_volume(SfxKind::RollWhoosh, 0.65));
     vfx_writer.write(SpawnVfxMessage {
         kind: VfxKind::FootstepDust,
@@ -892,7 +1146,7 @@ fn start_roll(
     PlayerAction::Rolling {
         dir,
         elapsed: 0.0,
-        duration: PLAYER_ROLL_DURATION,
+        duration: dur,
         afterimage_accum: 0.0,
     }
 }
@@ -901,6 +1155,7 @@ fn start_attack(
     combo_step: u8,
     heavy: bool,
     dir: Vec2,
+    tuning: &TuningConfig,
     stamina: &mut Stamina,
     anim: &mut SpriteAnimator,
     facing: &mut Facing,
@@ -912,11 +1167,15 @@ fn start_attack(
     };
     facing.0 = dir;
     let cost = if heavy {
-        STAMINA_COST_HEAVY
+        tuning.stamina_cost_heavy
     } else {
-        STAMINA_COST_LIGHT
+        tuning.stamina_cost_light
     };
-    stamina.consume(cost, STAMINA_REGEN_DELAY, STAMINA_EXHAUSTED_DELAY);
+    stamina.consume(
+        cost,
+        tuning.stamina_regen_delay,
+        tuning.stamina_exhausted_delay,
+    );
 
     let (row, frames, duration, active_start) = if heavy {
         (6, 8, 0.58, 0.25)
@@ -943,6 +1202,7 @@ fn start_attack(
 
 fn tick_stamina_and_poise_system(
     time: Res<Time>,
+    tuning: Res<TuningConfig>,
     hitstop: Res<HitstopState>,
     mut stamina_q: Query<(&mut Stamina, Option<&PlayerAction>)>,
     mut poise_q: Query<&mut Poise>,
@@ -960,11 +1220,11 @@ fn tick_stamina_and_poise_system(
             stam.regen_delay = (stam.regen_delay - dt).max(0.0);
         } else {
             let mult = if matches!(action, Some(PlayerAction::Blocking)) {
-                STAMINA_REGEN_BLOCK_MULT
+                tuning.stamina_regen_block_mult
             } else {
                 1.0
             };
-            stam.current = (stam.current + STAMINA_REGEN_PER_SEC * mult * dt).min(stam.max);
+            stam.current = (stam.current + tuning.stamina_regen_per_sec * mult * dt).min(stam.max);
         }
     }
 
@@ -1176,6 +1436,8 @@ fn update_projectiles_system(
 #[allow(clippy::too_many_arguments)]
 fn apply_damage_messages_system(
     mut commands: Commands,
+    tuning: Res<TuningConfig>,
+    dev: Res<DevToolsState>,
     mut reader: MessageReader<DamageMessage>,
     mut progress: ResMut<PlayerProgress>,
     mut parry_writer: MessageWriter<ParrySuccessMessage>,
@@ -1228,7 +1490,7 @@ fn apply_damage_messages_system(
         // 1. Check active Parry Window (Player only!)
         if is_player && msg.parryable {
             if let Some(PlayerAction::Parrying { elapsed, .. }) = player_action_opt.as_deref() {
-                if *elapsed >= PARRY_ACTIVE_START && *elapsed <= PARRY_ACTIVE_END {
+                if *elapsed >= tuning.parry_active_start && *elapsed <= tuning.parry_active_end {
                     if let Some(attacker) = msg.attacker {
                         progress.parries += 1;
                         parry_writer.write(ParrySuccessMessage {
@@ -1247,7 +1509,9 @@ fn apply_damage_messages_system(
                             trauma: 0.62,
                             direction: -msg.knockback.normalize_or_zero(),
                         });
-                        hitstop_writer.write(HitstopMessage { duration: 0.11 });
+                        hitstop_writer.write(HitstopMessage {
+                            duration: tuning.hitstop_parry,
+                        });
                         continue;
                     }
                 }
@@ -1273,7 +1537,11 @@ fn apply_damage_messages_system(
                     let block_stam_cost = (msg.poise_damage * 0.95).clamp(14.0, 48.0);
                     let mut guard_broken = false;
                     if let Some(ref mut stam) = stamina_opt {
-                        stam.consume(block_stam_cost, STAMINA_REGEN_DELAY, STAMINA_EXHAUSTED_DELAY);
+                        stam.consume(
+                            block_stam_cost,
+                            tuning.stamina_regen_delay,
+                            tuning.stamina_exhausted_delay,
+                        );
                         if stam.exhausted_timer > 0.0 {
                             guard_broken = true;
                         }
@@ -1307,7 +1575,9 @@ fn apply_damage_messages_system(
         }
 
         // Apply HP loss (preserve trailing display_delayed for Souls damage drain!)
-        hp.current = (hp.current - final_damage).max(0.0);
+        // In Dev God Mode, player still feels hitstop/knockback/flash but never drops below 1 HP.
+        let min_hp = if is_player && dev.god_mode { 1.0 } else { 0.0 };
+        hp.current = (hp.current - final_damage).max(min_hp);
         hp.delay_timer = 0.42;
 
         if !blocked {
@@ -1330,7 +1600,7 @@ fn apply_damage_messages_system(
                 poise.stagger_timer = stagger_dur;
                 if !is_player {
                     commands.entity(entity).insert(Riposteable {
-                        timer: RIPOSTE_WINDOW,
+                        timer: tuning.riposte_window,
                     });
                 } else if let Some(ref mut pa) = player_action_opt {
                     **pa = PlayerAction::Hurt { timer: 0.34 };
@@ -1374,7 +1644,11 @@ fn apply_damage_messages_system(
                 direction: msg.knockback.normalize_or_zero(),
             });
             hitstop_writer.write(HitstopMessage {
-                duration: if msg.heavy { 0.068 } else { 0.032 },
+                duration: if msg.heavy {
+                    tuning.hitstop_heavy
+                } else {
+                    tuning.hitstop_light
+                },
             });
         }
 
@@ -1408,27 +1682,27 @@ fn apply_damage_messages_system(
 
 fn handle_parry_success_system(
     mut commands: Commands,
+    tuning: Res<TuningConfig>,
     mut reader: MessageReader<ParrySuccessMessage>,
     mut query: Query<(&mut Poise, Option<&mut EnemyAi>, Option<&mut BellKeeperAi>, Option<&mut VaelorAi>)>,
 ) {
+    let window = tuning.riposte_window.max(0.5);
     for msg in reader.read() {
         if let Ok((mut poise, enemy_ai, bk_ai, vaelor_ai)) = query.get_mut(msg.parried_entity) {
             poise.current = 0.0;
-            poise.stagger_timer = RIPOSTE_WINDOW;
-            commands.entity(msg.parried_entity).insert(Riposteable {
-                timer: RIPOSTE_WINDOW,
-            });
+            poise.stagger_timer = window;
+            commands.entity(msg.parried_entity).insert(Riposteable { timer: window });
             if let Some(mut ai) = enemy_ai {
                 ai.state = EnemyAiState::Staggered;
-                ai.state_timer = RIPOSTE_WINDOW;
+                ai.state_timer = window;
             }
             if let Some(mut bk) = bk_ai {
                 bk.state = EnemyAiState::Staggered;
-                bk.state_timer = RIPOSTE_WINDOW;
+                bk.state_timer = window;
             }
             if let Some(mut v) = vaelor_ai {
                 v.state = EnemyAiState::Staggered;
-                v.state_timer = RIPOSTE_WINDOW;
+                v.state_timer = window;
             }
         }
     }
@@ -1524,5 +1798,103 @@ fn highlight_riposteable_targets_system(
     let tint = Color::linear_rgba(1.0 + 0.85 * pulse, 1.0 + 0.55 * pulse, 0.85, 1.0);
     for mut sprite in &mut riposte_q {
         sprite.color = tint;
+    }
+}
+
+/// Renders a subtle diegetic directional arc at the knight's feet and a brass crosshair
+/// at the world mouse cursor whenever a mouse-aiming mode is active.
+fn draw_aim_reticle_system(
+    mut gizmos: Gizmos,
+    tuning: Res<TuningConfig>,
+    dev: Res<DevToolsState>,
+    mouse_aim: Res<MouseAimState>,
+    player_q: Query<(&Transform, &Health, &PlayerAction, &LockOnState), With<Player>>,
+    target_q: Query<&Transform, (With<Enemy>, Without<Player>)>,
+) {
+    if !tuning.show_aim_reticle
+        || !tuning.aim_mode.uses_mouse()
+        || !mouse_aim.cursor_active
+        || dev.drawer_open
+    {
+        return;
+    }
+    let Ok((ptf, hp, action, lock_on)) = player_q.single() else {
+        return;
+    };
+    if hp.is_dead() {
+        return;
+    }
+
+    let ppos = ptf.translation.truncate();
+    let Some(cursor_world) = mouse_aim.world_pos else {
+        return;
+    };
+    let raw_dir = (cursor_world - ppos).normalize_or_zero();
+    let lock_dir = lock_on.target.and_then(|t| {
+        target_q
+            .get(t)
+            .ok()
+            .map(|ttf| (ttf.translation.truncate() - ppos).normalize_or_zero())
+    });
+    let display_dir = resolve_combat_aim_dir(
+        tuning.aim_mode,
+        true,
+        mouse_aim.aim_dir,
+        raw_dir,
+        lock_dir,
+        Vec2::ZERO,
+        raw_dir,
+    );
+    if display_dir.length_squared() < 0.01 {
+        return;
+    }
+
+    let magnetized = mouse_aim.magnet_target.is_some()
+        && !(tuning.aim_mode == AimMode::HybridLockOn && lock_on.target.is_some());
+    let blocking = matches!(action, PlayerAction::Blocking);
+
+    // 1. Subtle ground aim arc at knight's feet (offset slightly down toward feet)
+    let feet = ppos + Vec2::new(0.0, -10.0);
+    let arc_span = if blocking { 1.05 } else { 0.72 };
+    let arc_radius = if blocking { 20.0 } else { 22.0 };
+    let angle = display_dir.y.atan2(display_dir.x);
+    let arc_color = if blocking {
+        Color::srgba(0.65, 0.85, 1.0, 0.65)
+    } else if magnetized {
+        Color::srgba(1.0, 0.78, 0.30, 0.72)
+    } else {
+        Color::srgba(0.92, 0.78, 0.48, 0.45)
+    };
+    gizmos.arc_2d(
+        Isometry2d::new(feet, Rot2::radians(angle - FRAC_PI_2 - arc_span * 0.5)),
+        arc_span,
+        arc_radius,
+        arc_color,
+    );
+
+    // Tiny chevron tip pointing exactly along aim vector
+    let perp = Vec2::new(-display_dir.y, display_dir.x);
+    let tip = feet + display_dir * (arc_radius + 4.5);
+    let base_l = feet + display_dir * (arc_radius + 0.5) + perp * 3.0;
+    let base_r = feet + display_dir * (arc_radius + 0.5) - perp * 3.0;
+    gizmos.line_2d(base_l, tip, arc_color);
+    gizmos.line_2d(base_r, tip, arc_color);
+
+    // 2. Crisp diegetic brass crosshair at mouse world position
+    let reticle_color = if magnetized {
+        Color::srgba(1.0, 0.62, 0.24, 0.92)
+    } else {
+        Color::srgba(0.96, 0.84, 0.54, 0.82)
+    };
+    let r = if magnetized { 6.5 } else { 5.2 };
+    gizmos.circle_2d(Isometry2d::from_translation(cursor_world), r, reticle_color);
+    let tick_in = r + 1.8;
+    let tick_out = r + 5.2;
+    for dir in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+        gizmos.line_2d(
+            cursor_world + dir * tick_in,
+            cursor_world + dir * tick_out,
+            reticle_color,
+        );
     }
 }

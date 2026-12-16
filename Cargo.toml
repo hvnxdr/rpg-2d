@@ -2,6 +2,7 @@
 name = "ashes_of_the_sunken_cathedral"
 version = "0.1.0"
 edition = "2024"
+default-run = "ashes_of_the_sunken_cathedral"
 
 [dependencies]
 bevy = { version = "0.20.1", default-features = true, features = ["wav"] }

@@ -1,6 +1,8 @@
 /target
 /.venv
 /assets/generated_preview
+/playtest_clips
+/dev_cmd.json
 __pycache__/
 *.pyc
 *.log

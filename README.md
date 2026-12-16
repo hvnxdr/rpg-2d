@@ -34,7 +34,16 @@ A 15-minute **2D Dark Souls vertical slice** built with **Rust** and **Bevy 0.20
 | Lock-On Target | `Tab` or `MMB` | Right Stick Click |
 | Interact / Bonfire / Lever | `E` | `Y` / Triangle |
 | Mute Audio | `M` | — |
-| Performance HUD | `F3` | — |
+| Dev Drawer (Aim Mode, Warps, Gizmos, Speed, Perf HUD) | `` ` `` (Backtick) | — |
+| Pin 10s Playtest Clip + Screenshot | `\` or Mouse Back (`Thumb`) | `Select` / Share |
+| Step Slow-Mo (`0.2x` / `0.35x` / `0.5x` / `1.0x`) | `[` / `]` | — |
+| Performance HUD (Direct) | `` ` `` then `P` (or `F3`) | — |
+
+### Live Playtest & Hot-Reload Workflow
+- **Switchable Combat Aim Modes** (`` ` `` -> `A` or `aim_mode` in [`assets/tuning.json`](assets/tuning.json)): Live-toggle between `MouseMagnet` (mouse aim + soft cone magnetism, default), `MouseAim` (pure cursor free-aim), `HybridLockOn` (mouse free-aim + tight `Tab`/`MMB` lock-on), `CursorFace` (twin-stick always-face-cursor), and `MoveFacing` (original movement-facing mode).
+- **Zero-recompile feel tuning**: Edit [`assets/tuning.json`](assets/tuning.json) while the game is running — aim magnetism, recovery cancel timing, acceleration/damping, movement speed, roll duration/i-frames, input buffer, parry windows, hitstop, Estus timing, and camera zoom hot-reload automatically within ~0.25s.
+- **Instant telemetry clips**: Tap `\` (or Mouse Thumb Back / Gamepad `Select`) at any moment to dump the last 10 seconds of player/enemy combat telemetry + a live screenshot to `playtest_clips/clip_NNN/` (`timeline.json` + `frame.png`).
+- **Live external command file**: Write a JSON command or array to `dev_cmd.json` (e.g. `[{"Warp": "VaelorP2"}, {"SetGizmos": true}, {"SetSlowMo": 0.5}]`) to control the running game from a terminal or AI agent without touching debug keys.
 
 ## Running & Testing
 ```bash

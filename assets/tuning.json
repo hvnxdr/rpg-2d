@@ -1,0 +1,51 @@
+{
+  "aim_mode": "MouseMagnet",
+  "aim_magnet_deg": 22.0,
+  "aim_magnet_range": 115.0,
+  "attack_cancel_ratio": 0.58,
+  "move_accel": 22.0,
+  "velocity_damping": 18.0,
+  "show_aim_reticle": true,
+
+  "player_walk_speed": 128.0,
+  "player_sprint_speed": 188.0,
+  "player_block_speed": 74.0,
+  "player_roll_speed": 285.0,
+  "player_roll_duration": 0.40,
+  "player_roll_iframe_start": 0.02,
+  "player_roll_iframe_end": 0.30,
+  "input_buffer_window": 0.16,
+
+  "stamina_regen_per_sec": 36.0,
+  "stamina_regen_block_mult": 0.28,
+  "stamina_regen_delay": 0.55,
+  "stamina_exhausted_delay": 1.10,
+  "stamina_cost_light": 16.0,
+  "stamina_cost_heavy": 30.0,
+  "stamina_cost_roll": 22.0,
+  "stamina_cost_parry": 14.0,
+  "stamina_cost_sprint_per_sec": 20.0,
+
+  "parry_duration": 0.42,
+  "parry_active_start": 0.05,
+  "parry_active_end": 0.24,
+  "riposte_window": 2.6,
+  "riposte_range": 44.0,
+  "riposte_damage_mult": 2.8,
+
+  "light_damage_mult": 1.0,
+  "heavy_damage_mult": 1.75,
+  "hitstop_light": 0.032,
+  "hitstop_heavy": 0.068,
+  "hitstop_parry": 0.11,
+  "hitstop_riposte": 0.12,
+
+  "estus_drink_duration": 0.72,
+  "estus_heal_trigger_time": 0.38,
+  "estus_heal_amount": 70.0,
+
+  "camera_follow_speed": 8.5,
+  "camera_normal_zoom": 0.46,
+  "camera_boss_zoom": 0.54,
+  "camera_shake_scale": 1.0
+}

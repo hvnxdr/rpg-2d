@@ -77,6 +77,7 @@ fn ingest_camera_shake_system(
 
 fn update_camera_follow_system(
     time: Res<Time>,
+    tuning: Res<TuningConfig>,
     mut trauma: ResMut<CameraTrauma>,
     active_boss: Res<ActiveBossHud>,
     player_q: Query<(&Transform, &LockOnState, &Facing), (With<Player>, Without<MainCamera>)>,
@@ -102,15 +103,15 @@ fn update_camera_follow_system(
 
         // Slightly pull camera back during boss encounters for full arena telegraph visibility
         cam.target_scale = if active_boss.boss.is_some() {
-            0.54
+            tuning.camera_boss_zoom.clamp(0.25, 1.25)
         } else {
-            0.46
+            tuning.camera_normal_zoom.clamp(0.25, 1.25)
         };
 
         if cam.base_pos.distance_squared(desired) > 400.0 * 400.0 {
             cam.base_pos = desired;
         } else {
-            let follow_lerp = 1.0 - (-8.5 * dt).exp();
+            let follow_lerp = 1.0 - (-tuning.camera_follow_speed.max(1.0) * dt).exp();
             cam.base_pos = cam.base_pos.lerp(desired, follow_lerp);
         }
     }
@@ -123,7 +124,7 @@ fn update_camera_follow_system(
     let shake_offset = if trauma.trauma > 0.001 {
         cam.shake_time += dt * 42.0;
         let sq = trauma.trauma * trauma.trauma;
-        let max_px = 14.0 * sq;
+        let max_px = 14.0 * sq * tuning.camera_shake_scale.max(0.0);
         let ox = (cam.shake_time * 1.37).sin() * max_px + trauma.bias_dir.x * max_px * 0.45;
         let oy = (cam.shake_time * 1.93 + 1.1).cos() * max_px + trauma.bias_dir.y * max_px * 0.45;
         trauma.trauma = (trauma.trauma - dt * 2.1).max(0.0);
